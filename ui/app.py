@@ -9,7 +9,9 @@ Features:
 """
 
 import json
+import logging
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,7 +30,19 @@ ui_dir = str(Path(__file__).resolve().parent)
 while ui_dir in sys.path:
     sys.path.remove(ui_dir)
 
+from app.agent_loop import (  # noqa: E402
+    NO_TOOL_INFO_ANSWER,
+    is_status_only_answer,
+    resolve_final_answer,
+)
 from app.tools import compare_schemes  # noqa: E402
+from app.validation import (  # noqa: E402
+    MAX_QUESTION_LENGTH,
+    MIN_QUESTION_LENGTH,
+    validate_question,
+)
+
+logger = logging.getLogger("schemesaathi.ui")
 
 RECORDS_FILE = PROJECT_ROOT / "data" / "records.json"
 FEEDBACK_FILE = PROJECT_ROOT / "data" / "feedback.json"
@@ -59,8 +73,43 @@ REQUEST_HEADERS = {
 }
 
 
+def _sanitize_for_log(text: str) -> str:
+    """Truncate and strip potential API tokens before logging."""
+    cleaned = re.sub(r"Bearer\s+[A-Za-z0-9._-]+", "Bearer [REDACTED]", text or "")
+    cleaned = re.sub(r"(?:gsk_|AIza|sk-)[A-Za-z0-9_-]{8,}", "[REDACTED_KEY]", cleaned)
+    return cleaned[:400]
+
+
+def _extract_validation_summary(raw_text: str) -> str:
+    """Parse FastAPI HTTP 422 JSON payload into a concise human-readable message."""
+    try:
+        payload = json.loads(raw_text or "")
+    except (TypeError, ValueError):
+        return ""
+
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    if isinstance(detail, list):
+        messages = []
+        for item in detail:
+            if isinstance(item, dict):
+                msg = str(item.get("msg") or "").strip()
+                msg = re.sub(r"^Value error,\s*", "", msg)
+                if msg and msg not in messages:
+                    messages.append(msg)
+        return "; ".join(messages)
+    if isinstance(detail, str):
+        return detail.strip()
+    return ""
+
+
 def _format_api_error(status_code: int, raw_text: str) -> str:
-    """Format API error, replacing raw Cloudflare/Render HTML with user-friendly guidance."""
+    """Format API error concisely without raw JSON dumps or Cloudflare HTML."""
+    logger.warning(
+        "Backend API error status=%s detail=%s",
+        status_code,
+        _sanitize_for_log(raw_text),
+    )
+
     text_lower = (raw_text or "").lower()
     if "<!doctype html" in text_lower or "<html" in text_lower:
         if status_code == 429:
@@ -74,10 +123,54 @@ def _format_api_error(status_code: int, raw_text: str) -> str:
                 "Please wait a few seconds and retry."
             )
         return f"Backend returned HTTP {status_code}. The container may still be initializing."
+
+    if status_code == 422:
+        summary = _extract_validation_summary(raw_text)
+        if summary:
+            return (
+                f"Validation error: {summary}. "
+                f"Please enter {MIN_QUESTION_LENGTH}–{MAX_QUESTION_LENGTH} characters and try again."
+            )
+        return (
+            f"Validation error: Question must be {MIN_QUESTION_LENGTH}–{MAX_QUESTION_LENGTH} "
+            "non-space characters."
+        )
+
+    try:
+        payload = json.loads(raw_text or "")
+        detail = payload.get("detail") if isinstance(payload, dict) else None
+        if isinstance(detail, str) and detail.strip():
+            return f"Service error (HTTP {status_code}): {detail.strip()}"
+    except (TypeError, ValueError):
+        pass
+
     clean = (raw_text or "").strip()
     if len(clean) > 300:
         clean = clean[:300] + "..."
-    return f"API error ({status_code}): {clean}"
+    return f"Service error (HTTP {status_code}): {clean}"
+
+
+def extract_agent_outcome(data: dict) -> tuple[bool, dict | None, str]:
+    """Parse /agent JSON payload into (awaiting_approval, pending_info, final_answer)."""
+    if not isinstance(data, dict):
+        return False, None, NO_TOOL_INFO_ANSWER
+
+    is_awaiting = data.get("status") == "awaiting_approval" or bool(
+        data.get("awaiting_approval")
+    )
+    pending = data.get("pending") or data.get("pending_action")
+    if is_awaiting and pending:
+        return True, pending, ""
+
+    steps = data.get("steps") or []
+    answer = resolve_final_answer(data.get("answer", ""), steps)
+    if is_status_only_answer(answer):
+        for step in reversed(steps):
+            obs = str(step.get("observation") or "").strip()
+            if obs and not obs.startswith("Tool error:") and not is_status_only_answer(obs):
+                return False, None, obs
+        return False, None, NO_TOOL_INFO_ANSWER
+    return False, None, answer
 
 
 def make_api_request(
@@ -353,6 +446,125 @@ with tab_match:
                 if rec.get("source_url"):
                     st.markdown(f"[Official Scheme Portal]({rec.get('source_url')})")
 
+def _append_user_message_once(question: str) -> None:
+    """Append a user message unless the trailing unanswered turn is already identical."""
+    history = st.session_state.chat_history
+    if history and history[-1].get("role") == "user" and history[-1].get("content") == question:
+        return
+    history.append({"role": "user", "content": question})
+
+
+def _record_chat_failure(question: str, selected_mode: str, error_msg: str, status_code: int = 0) -> None:
+    """Store failure metadata for display and retry without duplicating history entries."""
+    st.session_state.failed_request = {
+        "question": question,
+        "mode": selected_mode,
+        "error": error_msg,
+        "status_code": status_code,
+        "is_validation": status_code == 422,
+    }
+
+
+def _apply_agent_response(data: dict) -> None:
+    """Apply a successful /agent JSON response to session state."""
+    st.session_state.agent_thread_id = data.get("thread_id") or st.session_state.agent_thread_id
+    awaiting, pending, answer = extract_agent_outcome(data)
+    if awaiting and pending:
+        st.session_state.pending_approval = pending
+        return
+    st.session_state.pending_approval = None
+    st.session_state.chat_history.append(
+        {"role": "assistant", "content": answer, "citations": []}
+    )
+
+
+def _submit_chat_question(question: str, selected_mode: str) -> None:
+    """Validate guard state, send at most one API request, and update chat state."""
+    if st.session_state.chat_in_flight:
+        return
+
+    st.session_state.failed_request = None
+    st.session_state.last_user_question = question
+    _append_user_message_once(question)
+    st.session_state.chat_in_flight = True
+    try:
+        if "RAG" in selected_mode:
+            resp = make_api_request(
+                "ask",
+                method="POST",
+                json_payload={"question": question, "top_k": 4},
+                timeout=35,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                answer = (data.get("answer") or "").strip() or NO_TOOL_INFO_ANSWER
+                citations = data.get("citations", [])
+                st.session_state.chat_history.append(
+                    {"role": "assistant", "content": answer, "citations": citations}
+                )
+            else:
+                err_msg = _format_api_error(resp.status_code, resp.text)
+                _record_chat_failure(question, selected_mode, err_msg, resp.status_code)
+        else:  # Agent mode
+            payload = {"question": question, "auto_approve": False}
+            if st.session_state.agent_thread_id:
+                payload["thread_id"] = st.session_state.agent_thread_id
+            resp = make_api_request("agent", method="POST", json_payload=payload, timeout=35)
+            if resp.status_code == 200:
+                _apply_agent_response(resp.json())
+            else:
+                if resp.status_code == 409 and not st.session_state.pending_approval:
+                    st.session_state.agent_thread_id = None
+                err_msg = _format_api_error(resp.status_code, resp.text)
+                _record_chat_failure(question, selected_mode, err_msg, resp.status_code)
+    except Exception as ex:
+        logger.warning("Failed to reach SchemeSaathi backend: %s", ex)
+        err_msg = "Could not reach SchemeSaathi backend. Please check your connection and try again."
+        _record_chat_failure(question, selected_mode, err_msg)
+    finally:
+        st.session_state.chat_in_flight = False
+
+
+def _submit_agent_approval(approve: bool, selected_mode: str) -> None:
+    """Resume a paused LangGraph agent turn after user approve/reject click."""
+    if st.session_state.chat_in_flight:
+        return
+
+    st.session_state.chat_in_flight = True
+    try:
+        resp = make_api_request(
+            "agent",
+            method="POST",
+            json_payload={
+                "thread_id": st.session_state.agent_thread_id,
+                "approve": approve,
+            },
+            timeout=30,
+        )
+        if resp.status_code == 200:
+            st.session_state.failed_request = None
+            _apply_agent_response(resp.json())
+        else:
+            err_msg = _format_api_error(resp.status_code, resp.text)
+            if resp.status_code == 409:
+                st.session_state.pending_approval = None
+            _record_chat_failure(
+                st.session_state.last_user_question or "",
+                selected_mode,
+                err_msg,
+                resp.status_code,
+            )
+    except Exception as ex:
+        logger.warning("Error resuming agent approval: %s", ex)
+        _record_chat_failure(
+            st.session_state.last_user_question or "",
+            selected_mode,
+            "Could not reach SchemeSaathi backend while resuming agent action.",
+        )
+    finally:
+        st.session_state.chat_in_flight = False
+
+
 # --- TAB 2: Chat & AI Agent ---
 with tab_chat:
     st.subheader("Grounded Scheme Q&A")
@@ -371,159 +583,137 @@ with tab_chat:
         st.session_state.agent_thread_id = None
     if "pending_approval" not in st.session_state:
         st.session_state.pending_approval = None
+    if "chat_in_flight" not in st.session_state:
+        st.session_state.chat_in_flight = False
+    if "failed_request" not in st.session_state:
+        st.session_state.failed_request = None
+    if "chat_validation_error" not in st.session_state:
+        st.session_state.chat_validation_error = None
+    if "last_user_question" not in st.session_state:
+        st.session_state.last_user_question = None
 
-    # Render previous messages
-    for msg in st.session_state.chat_history:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
-            if "citations" in msg and msg["citations"]:
-                with st.expander("📚 Citations & Official Sources"):
-                    for c in msg["citations"]:
-                        st.markdown(
-                            f"- **[{c['number']}] {c['title']}** (Page {c['page']}) — `{c['file']}`\n  *Source: {c['source']}*"
+    chat_container = st.container()
+    with chat_container:
+        # Render committed conversation messages
+        for msg in st.session_state.chat_history:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+                if msg.get("citations"):
+                    with st.expander("📚 Citations & Official Sources"):
+                        for c in msg["citations"]:
+                            st.markdown(
+                                f"- **[{c['number']}] {c['title']}** (Page {c['page']}) — `{c['file']}`\n  *Source: {c['source']}*"
+                            )
+                if "feedback_given" in msg:
+                    st.caption(f"Feedback recorded: {msg['feedback_given']}")
+
+        # Check if waiting for human-in-the-loop approval from /agent
+        if st.session_state.pending_approval:
+            pending = st.session_state.pending_approval
+            with st.container(border=True):
+                st.warning("⚠️ **Human Approval Required by Agent**")
+                st.markdown(f"The agent proposes to run tool: **`{pending.get('tool')}`**")
+                st.code(json.dumps(pending.get("input"), indent=2))
+                c_app, c_rej = st.columns(2)
+                if c_app.button(
+                    "✅ Approve Tool Execution",
+                    use_container_width=True,
+                    disabled=st.session_state.chat_in_flight,
+                    key="approve_tool_btn",
+                ):
+                    with st.spinner("Executing approved tool..."):
+                        _submit_agent_approval(True, mode)
+                    st.rerun()
+                if c_rej.button(
+                    "❌ Reject Tool Execution",
+                    use_container_width=True,
+                    disabled=st.session_state.chat_in_flight,
+                    key="reject_tool_btn",
+                ):
+                    with st.spinner("Cancelling tool execution..."):
+                        _submit_agent_approval(False, mode)
+                    st.rerun()
+
+        # Render failed request banner with retry path without duplicating chat history
+        if st.session_state.failed_request:
+            failed = st.session_state.failed_request
+            with st.chat_message("assistant"):
+                if failed.get("is_validation"):
+                    st.warning(failed["error"])
+                else:
+                    st.error(failed["error"])
+                col_retry, col_dismiss, _ = st.columns([1.5, 1.5, 7])
+                with col_retry:
+                    if st.button(
+                        "🔄 Retry",
+                        key="retry_failed_chat_btn",
+                        disabled=st.session_state.chat_in_flight,
+                    ):
+                        with st.spinner("Retrying request..."):
+                            _submit_chat_question(failed["question"], mode)
+                        st.rerun()
+                with col_dismiss:
+                    if st.button("Dismiss", key="dismiss_failed_chat_btn"):
+                        st.session_state.failed_request = None
+                        st.rerun()
+
+        # Thumbs up/down feedback on the latest valid assistant answer
+        if (
+            st.session_state.chat_history
+            and st.session_state.chat_history[-1]["role"] == "assistant"
+            and not st.session_state.failed_request
+            and not st.session_state.pending_approval
+        ):
+            last_idx = len(st.session_state.chat_history) - 1
+            last_msg = st.session_state.chat_history[last_idx]
+            if "feedback_given" not in last_msg:
+                col_fb1, col_fb2, col_fb3 = st.columns([1, 1, 8])
+                with col_fb1:
+                    if st.button("👍 Helpful", key=f"up_{last_idx}"):
+                        save_feedback(
+                            st.session_state.last_user_question or "Query",
+                            last_msg["content"],
+                            "positive",
+                            mode,
                         )
-            if "feedback_given" in msg:
-                st.caption(f"Feedback recorded: {msg['feedback_given']}")
-
-    # Check if waiting for human-in-the-loop approval from /agent
-    if st.session_state.pending_approval:
-        pending = st.session_state.pending_approval
-        with st.container(border=True):
-            st.warning("⚠️ **Human Approval Required by Agent**")
-            st.markdown(f"The agent proposes to run tool: **`{pending.get('tool')}`**")
-            st.code(json.dumps(pending.get("input"), indent=2))
-            c_app, c_rej = st.columns(2)
-            if c_app.button("✅ Approve Tool Execution", use_container_width=True):
-                try:
-                    res = make_api_request(
-                        "agent",
-                        method="POST",
-                        json_payload={
-                            "thread_id": st.session_state.agent_thread_id,
-                            "approve": True,
-                        },
-                        timeout=30,
-                    ).json()
-                    st.session_state.pending_approval = None
-                    answer_text = res.get("answer", "")
-                    st.session_state.chat_history.append(
-                        {"role": "assistant", "content": answer_text, "citations": []}
-                    )
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"Error resuming agent: {e}")
-            if c_rej.button("❌ Reject Tool Execution", use_container_width=True):
-                try:
-                    res = make_api_request(
-                        "agent",
-                        method="POST",
-                        json_payload={
-                            "thread_id": st.session_state.agent_thread_id,
-                            "approve": False,
-                        },
-                        timeout=30,
-                    ).json()
-                    st.session_state.pending_approval = None
-                    answer_text = res.get("answer", "Action cancelled by user.")
-                    st.session_state.chat_history.append(
-                        {"role": "assistant", "content": answer_text, "citations": []}
-                    )
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"Error resuming agent: {e}")
-
-    # Chat input
-    user_query = st.chat_input("E.g., Can a farmer paying income tax receive PM-KISAN?")
-    if user_query:
-        st.session_state.chat_history.append({"role": "user", "content": user_query})
-        with st.chat_message("user"):
-            st.markdown(user_query)
-
-        with st.chat_message("assistant"):
-            with st.spinner("Consulting SchemeSaathi knowledge base..."):
-                try:
-                    if "RAG" in mode:
-                        resp = make_api_request(
-                            "ask",
-                            method="POST",
-                            json_payload={"question": user_query, "top_k": 4},
-                            timeout=35,
+                        last_msg["feedback_given"] = "👍 Helpful"
+                        st.rerun()
+                with col_fb2:
+                    if st.button("👎 Not helpful", key=f"down_{last_idx}"):
+                        save_feedback(
+                            st.session_state.last_user_question or "Query",
+                            last_msg["content"],
+                            "negative",
+                            mode,
                         )
-                        if resp.status_code == 200:
-                            data = resp.json()
-                            answer = data.get("answer", "No answer received.")
-                            citations = data.get("citations", [])
-                            st.markdown(answer)
-                            if citations:
-                                with st.expander("📚 Citations & Official Sources"):
-                                    for c in citations:
-                                        st.markdown(
-                                            f"- **[{c['number']}] {c['title']}** (Page {c['page']}) — `{c['file']}`\n  *Source: {c['source']}*"
-                                        )
-                            st.session_state.chat_history.append(
-                                {
-                                    "role": "assistant",
-                                    "content": answer,
-                                    "citations": citations,
-                                }
-                            )
-                        else:
-                            err_msg = _format_api_error(resp.status_code, resp.text)
-                            st.error(err_msg)
-                            st.session_state.chat_history.append(
-                                {"role": "assistant", "content": err_msg, "citations": []}
-                            )
-                    else:  # Agent mode
-                        payload = {"question": user_query, "auto_approve": False}
-                        if st.session_state.agent_thread_id:
-                            payload["thread_id"] = st.session_state.agent_thread_id
-                        resp = make_api_request("agent", method="POST", json_payload=payload, timeout=35)
-                        if resp.status_code == 200:
-                            data = resp.json()
-                            st.session_state.agent_thread_id = data.get("thread_id")
-                            if data.get("awaiting_approval"):
-                                st.session_state.pending_approval = data.get("pending_action")
-                                st.warning("Agent requested tool approval. See above.")
-                                st.rerun()
-                            else:
-                                answer = data.get("answer", "Done.")
-                                st.markdown(answer)
-                                st.session_state.chat_history.append(
-                                    {
-                                        "role": "assistant",
-                                        "content": answer,
-                                        "citations": [],
-                                    }
-                                )
-                        else:
-                            err_msg = _format_api_error(resp.status_code, resp.text)
-                            st.error(err_msg)
-                            st.session_state.chat_history.append(
-                                {"role": "assistant", "content": err_msg, "citations": []}
-                            )
-                except Exception as ex:
-                    err_msg = f"Could not reach SchemeSaathi backend: {ex}"
-                    st.error(err_msg)
-                    st.session_state.chat_history.append(
-                        {"role": "assistant", "content": err_msg, "citations": []}
-                    )
+                        last_msg["feedback_given"] = "👎 Not helpful"
+                        st.rerun()
 
-    # Thumbs up/down feedback on the latest assistant answer
-    if st.session_state.chat_history and st.session_state.chat_history[-1]["role"] == "assistant":
-        last_idx = len(st.session_state.chat_history) - 1
-        last_msg = st.session_state.chat_history[last_idx]
-        if "feedback_given" not in last_msg:
-            col_fb1, col_fb2, col_fb3 = st.columns([1, 1, 8])
-            with col_fb1:
-                if st.button("👍 Helpful", key=f"up_{last_idx}"):
-                    save_feedback(user_query or "Query", last_msg["content"], "positive", mode)
-                    last_msg["feedback_given"] = "👍 Helpful"
-                    st.rerun()
-            with col_fb2:
-                if st.button("👎 Not helpful", key=f"down_{last_idx}"):
-                    save_feedback(user_query or "Query", last_msg["content"], "negative", mode)
-                    last_msg["feedback_given"] = "👎 Not helpful"
-                    st.rerun()
+    # Chat input and inline validation alert
+    user_query = st.chat_input(
+        "E.g., Can a farmer paying income tax receive PM-KISAN?",
+        key="chat_question_input",
+        disabled=bool(st.session_state.chat_in_flight),
+    )
+    validation_slot = st.empty()
+
+    if user_query is not None:
+        if st.session_state.chat_in_flight:
+            st.session_state.chat_validation_error = (
+                "A request is already in progress. Please wait for it to finish."
+            )
+        else:
+            is_valid, cleaned_query, val_err = validate_question(user_query)
+            if not is_valid:
+                st.session_state.chat_validation_error = val_err
+            else:
+                st.session_state.chat_validation_error = None
+                with st.spinner("Consulting SchemeSaathi knowledge base..."):
+                    _submit_chat_question(cleaned_query, mode)
+                st.rerun()
+
+    if st.session_state.chat_validation_error:
+        validation_slot.warning(st.session_state.chat_validation_error)
 
 # --- TAB 3: Scheme Comparator ---
 with tab_compare:

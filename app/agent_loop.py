@@ -8,6 +8,8 @@ We run the tool, show the model what it returned, and repeat until the
 model finishes or MAX_STEPS tool calls have been used.
 """
 
+import re
+
 from app import llm
 from app.chat import ChatParseError, load_prompt
 from app.rag import extract_json
@@ -17,10 +19,73 @@ MAX_STEPS = 4
 MAX_OBSERVATION_CHARS = 3000
 HISTORY_TURNS = 3
 
+STATUS_ONLY_PHRASES = {
+    "",
+    "done",
+    "tool executed",
+    "task completed",
+    "completed",
+    "finished",
+    "ok",
+    "okay",
+    "success",
+}
+
+NO_TOOL_INFO_ANSWER = (
+    "I could not find relevant information in the available scheme documents "
+    "to answer your question."
+)
+
 GIVE_UP_ANSWER = (
     "I could not finish this within the allowed number of steps, so I do not "
     "have a reliable answer."
 )
+
+
+def is_status_only_answer(text):
+    """True when text is blank or a generic execution status like 'Done.'."""
+    normalized = re.sub(r"[.\s!]+$", "", str(text or "").strip()).lower()
+    return normalized in STATUS_ONLY_PHRASES
+
+
+def _extract_tool_sources(tool_steps):
+    """Collect 'Sources: ...' lines emitted by tool observations."""
+    sources = []
+    seen = set()
+    for step in tool_steps:
+        obs = str(step.get("observation") or "")
+        for line in obs.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("Sources:"):
+                val = stripped[len("Sources:") :].strip()
+                if val and val not in seen:
+                    seen.add(val)
+                    sources.append(val)
+    return "; ".join(sources)
+
+
+def resolve_final_answer(answer, steps):
+    """Ensure tool-assisted answers reflect tool output rather than status placeholders."""
+    clean_answer = str(answer or "").strip()
+    tool_steps = [s for s in (steps or []) if s.get("action") in TOOLS]
+    if not tool_steps:
+        return clean_answer
+
+    if is_status_only_answer(clean_answer):
+        for step in reversed(tool_steps):
+            obs = str(step.get("observation") or "").strip()
+            if (
+                obs
+                and not obs.startswith("Tool error:")
+                and not is_status_only_answer(obs)
+            ):
+                return obs
+        return NO_TOOL_INFO_ANSWER
+
+    sources_text = _extract_tool_sources(tool_steps)
+    if sources_text and "sources:" not in clean_answer.lower():
+        clean_answer = f"{clean_answer}\n\nSources: {sources_text}"
+    return clean_answer
 
 
 def scheme_names():
@@ -117,6 +182,8 @@ def run_tool(action, tools=None):
         observation = tools[action["action"]](action["input"])
     except ToolError as error:
         observation = f"Tool error: {error}"
+    if observation is None:
+        return ""
     return str(observation)[:MAX_OBSERVATION_CHARS]
 
 
@@ -134,7 +201,8 @@ def run_agent(question, history=None, max_steps=MAX_STEPS, complete_fn=None, too
     while True:
         action = next_action(question, steps, history, complete_fn)
         if action["action"] == "final":
-            return {"answer": action["answer"], "steps": steps, "finished": True}
+            answer = resolve_final_answer(action["answer"], steps)
+            return {"answer": answer, "steps": steps, "finished": True}
         if len(steps) >= max_steps:
             return {"answer": GIVE_UP_ANSWER, "steps": steps, "finished": False}
         steps.append(make_step(action, run_tool(action, tools)))

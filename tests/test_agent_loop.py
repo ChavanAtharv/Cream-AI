@@ -121,3 +121,73 @@ def test_system_prompt_lists_both_tools():
     prompt = build_system_prompt()
     assert "ask_documents" in prompt and "compare_schemes" in prompt
     assert "{tools}" not in prompt and "{schemes}" not in prompt
+
+
+def test_agent_never_returns_done_when_tool_produces_useful_output():
+    tool_output = (
+        "Atal Pension Yojana joining age is 18 to 40 years; the documents do not specify an application deadline.\n"
+        "Sources: Atal Pension Yojana Guidelines (page 2) https://www.myscheme.gov.in/schemes/apy"
+    )
+    llm = scripted(
+        act(action="ask_documents", input="what is the apy deadline"),
+        act(action="final", answer="Done."),
+    )
+    result = run_agent(
+        "what is the apy deadline",
+        complete_fn=llm,
+        tools={"ask_documents": lambda q: tool_output},
+    )
+    assert result["finished"] is True
+    assert result["answer"] != "Done."
+    assert "18 to 40 years" in result["answer"]
+    assert "https://www.myscheme.gov.in/schemes/apy" in result["answer"]
+
+
+def test_agent_preserves_sources_when_final_answer_omits_them():
+    tool_output = (
+        "Income-tax payers are excluded from APY from 1st October 2022.\n"
+        "Sources: Atal Pension Yojana Guidelines (page 2) https://www.myscheme.gov.in/schemes/apy"
+    )
+    llm = scripted(
+        act(action="ask_documents", input="apy eligibility"),
+        act(action="final", answer="Income-tax payers cannot join APY from 1st October 2022."),
+    )
+    result = run_agent(
+        "apy eligibility",
+        complete_fn=llm,
+        tools={"ask_documents": lambda q: tool_output},
+    )
+    assert "Income-tax payers cannot join APY" in result["answer"]
+    assert "Sources: Atal Pension Yojana Guidelines (page 2)" in result["answer"]
+
+
+def test_agent_empty_tool_result_produces_clear_fallback():
+    llm = scripted(
+        act(action="ask_documents", input="what is the apy deadline"),
+        act(action="final", answer="Tool executed."),
+    )
+    result = run_agent(
+        "what is the apy deadline",
+        complete_fn=llm,
+        tools={"ask_documents": lambda q: ""},
+    )
+    assert result["finished"] is True
+    assert "Tool executed" not in result["answer"]
+    assert "could not find" in result["answer"].lower()
+
+
+def test_agent_unsupported_deadline_does_not_invent_date():
+    tool_output = (
+        "I don't know. The available APY guidelines do not specify an application deadline; they only specify an entry age of 18 to 40 years."
+    )
+    llm = scripted(
+        act(action="ask_documents", input="what is the apy deadline"),
+        act(action="final", answer="Done."),
+    )
+    result = run_agent(
+        "what is the apy deadline",
+        complete_fn=llm,
+        tools={"ask_documents": lambda q: tool_output},
+    )
+    assert "do not specify an application deadline" in result["answer"]
+    assert "Sources:" not in result["answer"]

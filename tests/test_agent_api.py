@@ -47,6 +47,8 @@ def test_bad_requests_are_rejected():
     assert client.post("/agent", json={"question": "hello there", "approve": True}).status_code == 422
     assert client.post("/agent", json={"approve": True}).status_code == 422  # no thread_id
     assert client.post("/agent", json={"question": "hi"}).status_code == 422  # too short
+    assert client.post("/agent", json={"question": "   "}).status_code == 422  # whitespace only
+    assert client.post("/agent", json={"question": "  ab  "}).status_code == 422  # too short after trim
 
 
 def test_provider_and_parse_errors():

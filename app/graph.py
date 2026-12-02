@@ -89,7 +89,9 @@ def build_graph(checkpointer=None, complete_fn=None, tools=None):
         return {"answer": agent_loop.GIVE_UP_ANSWER}
 
     def finish(state):
-        answer = state.get("answer") or state["action"].get("answer", "")
+        raw_answer = state.get("answer") or state["action"].get("answer", "")
+        steps = state.get("steps", [])
+        answer = agent_loop.resolve_final_answer(raw_answer, steps)
         turn = {"question": state["question"], "answer": answer}
         history = (state.get("history", []) + [turn])[-MAX_HISTORY_TURNS:]
         return {"answer": answer, "finished": True, "history": history}

@@ -7,10 +7,10 @@ Run from the project root:
 import logging
 import time
 import uuid
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from app.cache import CACHE
 from app.chat import ChatParseError, answer_question
@@ -18,6 +18,7 @@ from app.llm import LLMError
 from app.rag import answer_question as rag_answer
 from app.records import get_by_id, load_records
 from app.smart_search import SmartSearcher
+from app.validation import MAX_QUESTION_LENGTH, MIN_QUESTION_LENGTH
 from app.vectorstore import is_indexed
 from app.vectorstore import search as semantic_search
 
@@ -58,30 +59,40 @@ async def measure_request_latency(request: Request, call_next):
     return response
 
 
+CleanQuestion = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        min_length=MIN_QUESTION_LENGTH,
+        max_length=MAX_QUESTION_LENGTH,
+    ),
+]
+
+
 class QuestionIn(BaseModel):
     """Request body for POST /questions."""
 
-    question: str = Field(..., min_length=3, max_length=500)
+    question: CleanQuestion
 
 
 class ChatIn(BaseModel):
     """Request body for POST /chat."""
 
-    question: str = Field(..., min_length=3, max_length=500)
+    question: CleanQuestion
     prompt_version: Literal["v1", "v2"] = "v2"
 
 
 class AskIn(BaseModel):
     """Request body for POST /ask."""
 
-    question: str = Field(..., min_length=3, max_length=500)
+    question: CleanQuestion
     top_k: int = Field(4, ge=1, le=10)
 
 
 class AgentIn(BaseModel):
     """Request body for POST /agent: a new question, or an approval decision."""
 
-    question: Optional[str] = Field(None, min_length=3, max_length=500)
+    question: Optional[CleanQuestion] = None
     thread_id: Optional[str] = Field(None, min_length=1, max_length=100)
     approve: Optional[bool] = None
     auto_approve: bool = False

@@ -38,4 +38,7 @@ def test_ask_provider_and_parse_errors():
 
 def test_ask_rejects_bad_input():
     assert client.post("/ask", json={"question": "hi"}).status_code == 422
+    assert client.post("/ask", json={"question": "   "}).status_code == 422
+    assert client.post("/ask", json={"question": "  a "}).status_code == 422
+    assert client.post("/ask", json={"question": "x" * 501}).status_code == 422
     assert client.post("/ask", json={"question": "income tax payer?", "top_k": 0}).status_code == 422

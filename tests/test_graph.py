@@ -97,3 +97,29 @@ def test_looping_agent_gives_up_instead_of_running_forever():
     result = run_turn(graph, "t7", question="loop", auto_approve=True)
     assert result["status"] == "done"
     assert "could not finish" in result["answer"]
+
+
+def test_graph_passes_tool_result_and_never_returns_status_only_done():
+    tool_msg = (
+        "The available APY guidelines do not specify an application deadline.\n"
+        "Sources: Atal Pension Yojana Guidelines (page 2) https://www.myscheme.gov.in/schemes/apy"
+    )
+    llm = scripted(
+        act(action="ask_documents", input="what is the apy deadline"),
+        act(action="final", answer="Task completed."),
+    )
+    graph = build_graph(
+        complete_fn=llm,
+        tools={"ask_documents": lambda q: tool_msg, "compare_schemes": lambda n: "| table |"},
+    )
+    first = run_turn(graph, "t_apy", question="what is the apy deadline")
+    assert first["status"] == "awaiting_approval"
+    assert first["pending"]["tool"] == "ask_documents"
+
+    second = run_turn(graph, "t_apy", approve=True)
+    assert second["status"] == "done"
+    assert tool_msg in llm.prompts[1]
+    assert second["answer"] != "Task completed."
+    assert second["answer"] != "Done."
+    assert "do not specify an application deadline" in second["answer"]
+    assert "https://www.myscheme.gov.in/schemes/apy" in second["answer"]
