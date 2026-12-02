@@ -506,7 +506,7 @@ def _submit_chat_question(question: str, selected_mode: str) -> None:
                 err_msg = _format_api_error(resp.status_code, resp.text)
                 _record_chat_failure(question, selected_mode, err_msg, resp.status_code)
         else:  # Agent mode
-            payload = {"question": question, "auto_approve": False}
+            payload = {"question": question, "auto_approve": True}
             if st.session_state.agent_thread_id:
                 payload["thread_id"] = st.session_state.agent_thread_id
             resp = make_api_request("agent", method="POST", json_payload=payload, timeout=35)

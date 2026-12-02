@@ -25,6 +25,7 @@ def test_new_question_runs_a_turn_and_creates_a_thread_id():
     assert response.status_code == 200
     kwargs = run.call_args.kwargs
     assert kwargs["question"] == "compare APY and PM-KISAN"
+    assert kwargs["auto_approve"] is True
     assert len(run.call_args.args[1]) == 32  # generated thread id
 
 

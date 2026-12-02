@@ -95,7 +95,7 @@ class AgentIn(BaseModel):
     question: Optional[CleanQuestion] = None
     thread_id: Optional[str] = Field(None, min_length=1, max_length=100)
     approve: Optional[bool] = None
-    auto_approve: bool = False
+    auto_approve: bool = True
 
 
 @app.get("/health")

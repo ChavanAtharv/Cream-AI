@@ -253,19 +253,7 @@ def test_rag_http_422_response_displays_concise_validation_error_without_duplica
     assert '"loc"' not in at.warning[0].value
 
 
-def test_agent_mode_handles_awaiting_approval_and_displays_real_answer():
-    awaiting_resp = _mock_response(
-        200,
-        {
-            "status": "awaiting_approval",
-            "thread_id": "thread-apy-1",
-            "pending": {
-                "tool": "ask_documents",
-                "input": "what is the apy deadline",
-                "message": "Do you approve running this tool?",
-            },
-        },
-    )
+def test_agent_mode_runs_tools_without_approval_and_displays_real_answer():
     final_resp = _mock_response(
         200,
         {
@@ -287,19 +275,15 @@ def test_agent_mode_handles_awaiting_approval_and_displays_real_answer():
     )
 
     with patch("requests.get", return_value=_mock_get_records()), patch(
-        "requests.post", side_effect=[awaiting_resp, final_resp]
+        "requests.post", return_value=final_resp
     ) as mock_post:
         at = AppTest.from_file(UI_APP_PATH).run()
         at.radio(key="chat_mode_radio").set_value("Autonomous Agent (/agent)").run()
         at.chat_input(key="chat_question_input").set_value("what is the apy deadline").run()
 
         assert mock_post.call_count == 1
-        assert at.session_state["pending_approval"] is not None
-        assert len(at.session_state["chat_history"]) == 1  # user message only, NOT "Done."
-
-        # Approve tool execution
-        at.button(key="approve_tool_btn").click().run()
-        assert mock_post.call_count == 2
+        sent_payload = mock_post.call_args.kwargs["json"]
+        assert sent_payload["auto_approve"] is True
         assert at.session_state["pending_approval"] is None
         history = at.session_state["chat_history"]
         assert len(history) == 2
